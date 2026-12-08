@@ -22,6 +22,7 @@ benchmark "shared_access" {
   documentation = file("./perimeter/docs/shared_access.md")
   children = [
     benchmark.ram_shared_access,
+    benchmark.resource_policy_shared_access,
     benchmark.shared_access_settings
   ]
 
@@ -935,5 +936,91 @@ control "rds_db_snapshot_shared_with_trusted_accounts" {
 
   tags = merge(local.aws_perimeter_common_tags, {
     service = "AWS/RDS"
+  })
+}
+
+benchmark "resource_policy_shared_access" {
+  title         = "Resource Policy Shared Access"
+  description   = "Resources should only grant access to trusted accounts through statements in their resource policies."
+  documentation = file("./perimeter/docs/resource_policy_shared_access.md")
+  children = [
+    control.s3_bucket_policy_shared_with_trusted_accounts
+  ]
+
+  tags = merge(local.aws_perimeter_common_tags, {
+    type = "Benchmark"
+  })
+}
+
+locals {
+  # Accounts named in the AWS principals of a resource policy's Allow statements, other than the
+  # resource's own account and the trusted accounts in $1. Public principals ("*") are left to the
+  # Resource Policy Public Access benchmark.
+  resource_policy_shared_sql = <<-EOQ
+    with principal_accounts as (
+      select
+        r.__ARN_COLUMN__ as resource_arn,
+        r.account_id as owner_account_id,
+        case
+          when p ~ '^[0-9]{12}$' then p
+          when p like 'arn:%' then split_part(p, ':', 5)
+        end as principal_account
+      from
+        __TABLE_NAME__ as r,
+        jsonb_array_elements(r.policy_std -> 'Statement') as s,
+        jsonb_array_elements_text(s -> 'Principal' -> 'AWS') as p
+      where
+        s ->> 'Effect' = 'Allow'
+    ),
+    untrusted as (
+      select
+        resource_arn,
+        jsonb_agg(distinct principal_account) as untrusted_accounts
+      from
+        principal_accounts
+      where
+        principal_account is not null
+        and principal_account <> ''
+        and principal_account <> owner_account_id
+        and not (principal_account = any (($1)::text[]))
+      group by
+        resource_arn
+    )
+    select
+      r.__ARN_COLUMN__ as resource,
+      case
+        when r.policy is null then 'info'
+        when u.untrusted_accounts is null then 'ok'
+        else 'alarm'
+      end as status,
+      case
+        when r.policy is null then r.title || ' does not have a defined policy or has insufficient access to the policy.'
+        when u.untrusted_accounts is null then r.title || ' policy only grants access to trusted accounts.'
+        when jsonb_array_length(u.untrusted_accounts) > 2
+          then r.title || ' policy grants access to untrusted accounts ' || (u.untrusted_accounts ->> 0) || ', ' || (u.untrusted_accounts ->> 1) || ' and ' || (jsonb_array_length(u.untrusted_accounts) - 2)::text || ' more.'
+        when jsonb_array_length(u.untrusted_accounts) = 2
+          then r.title || ' policy grants access to untrusted accounts ' || (u.untrusted_accounts ->> 0) || ' and ' || (u.untrusted_accounts ->> 1) || '.'
+        else r.title || ' policy grants access to untrusted account ' || (u.untrusted_accounts ->> 0) || '.'
+      end as reason
+      ${local.tag_dimensions_sql}
+      ${replace(local.common_dimensions_qualifier_sql, "__QUALIFIER__", "r.")}
+    from
+      __TABLE_NAME__ as r
+      left join untrusted as u on u.resource_arn = r.__ARN_COLUMN__;
+  EOQ
+}
+
+control "s3_bucket_policy_shared_with_trusted_accounts" {
+  title       = "S3 bucket policies should only grant access to trusted accounts"
+  description = "This control checks whether S3 bucket policies grant access to AWS accounts other than the bucket's own account and the trusted accounts."
+  sql         = replace(replace(local.resource_policy_shared_sql, "__TABLE_NAME__", "aws_s3_bucket"), "__ARN_COLUMN__", "arn")
+
+  param "trusted_accounts" {
+    description = "A list of trusted accounts."
+    default     = var.trusted_accounts
+  }
+
+  tags = merge(local.aws_perimeter_common_tags, {
+    service = "AWS/S3"
   })
 }
